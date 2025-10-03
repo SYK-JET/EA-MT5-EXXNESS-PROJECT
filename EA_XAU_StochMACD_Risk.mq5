@@ -26,6 +26,12 @@ input int      FastEMA             = 12;
 input int      SlowEMA             = 26;
 input int      SignalSMA           = 9;
 
+// Trailing (Swing-based)
+input bool     InpUseSwingTrailing     = true;   // ใช้ Swing Trailing หรือไม่
+input int      InpTrailActivatePoints  = 1500;   // เริ่ม Trailing เมื่อกำไรถึง (points)
+input int      InpSwingLeft            = 2;      // ซ้ายของสวิง (จำนวนแท่ง)
+input int      InpSwingRight           = 2;      // ขวาของสวิง (จำนวนแท่ง)
+
 //=== Globals ===
 MqlTick       tick;
 datetime      lastBarTime = 0;
@@ -105,6 +111,110 @@ bool EnsureStopsDistance(double &sl, double &tp, int type){
       if((tick.bid - tp) < req*p)  tp = tick.bid - req*p;
    }
    return true;
+}
+
+//--- Swing detection helpers
+bool FindLastSwingLow(int left, int right, int maxScanBars, double &swingLow){
+   swingLow = 0.0;
+   int bars = Bars(_Symbol, _Period);
+   if(bars <= left + right + 2) return false;
+   int start = 1 + right; // เริ่มจากแท่งปิดล่าสุดด้านขวาของสวิง
+   int limit = MathMin(start + maxScanBars, bars - 1 - left);
+   for(int i = start; i <= limit; i++){
+      double center = iLow(_Symbol, _Period, i);
+      bool ok = true;
+      for(int j=1; j<=left && ok; j++){
+         if(!(center < iLow(_Symbol, _Period, i + j))) ok = false;
+      }
+      for(int j=1; j<=right && ok; j++){
+         if(!(center <= iLow(_Symbol, _Period, i - j))) ok = false;
+      }
+      if(ok){
+         swingLow = center;
+         return true;
+      }
+   }
+   return false;
+}
+
+bool FindLastSwingHigh(int left, int right, int maxScanBars, double &swingHigh){
+   swingHigh = 0.0;
+   int bars = Bars(_Symbol, _Period);
+   if(bars <= left + right + 2) return false;
+   int start = 1 + right;
+   int limit = MathMin(start + maxScanBars, bars - 1 - left);
+   for(int i = start; i <= limit; i++){
+      double center = iHigh(_Symbol, _Period, i);
+      bool ok = true;
+      for(int j=1; j<=left && ok; j++){
+         if(!(center > iHigh(_Symbol, _Period, i + j))) ok = false;
+      }
+      for(int j=1; j<=right && ok; j++){
+         if(!(center >= iHigh(_Symbol, _Period, i - j))) ok = false;
+      }
+      if(ok){
+         swingHigh = center;
+         return true;
+      }
+   }
+   return false;
+}
+
+void DoSwingTrailing(){
+   if(!InpUseSwingTrailing) return;
+   if(!SymbolInfoTick(_Symbol, tick)) return;
+
+   double p = _Point;
+   int maxScanBars = 300; // จำกัดระยะสแกนสวิง
+
+   for(int i=PositionsTotal()-1; i>=0; i--){
+      ulong ticket = PositionGetTicket(i);
+      if(!PositionSelectByTicket(ticket)) continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      if(PositionGetInteger(POSITION_MAGIC) != (long)InpMagic) continue;
+
+      long   type     = PositionGetInteger(POSITION_TYPE);
+      double price    = PositionGetDouble(POSITION_PRICE_OPEN);
+      double slCur    = PositionGetDouble(POSITION_SL);
+      double tpCur    = PositionGetDouble(POSITION_TP);
+
+      // กำไรปัจจุบันเป็น points
+      double profitPts = 0.0;
+      if(type == POSITION_TYPE_BUY)  profitPts = (tick.bid - price) / p;
+      if(type == POSITION_TYPE_SELL) profitPts = (price - tick.ask) / p;
+      if(profitPts < InpTrailActivatePoints) continue; // ยังไม่ถึงเงื่อนไขเริ่ม Trailing
+
+      if(type == POSITION_TYPE_BUY){
+         double swingLow;
+         if(!FindLastSwingLow(InpSwingLeft, InpSwingRight, maxScanBars, swingLow)) continue;
+         double slNew = swingLow;
+         // ปรับให้ตรงตามข้อกำหนด stop/freeze level โดยไม่เปลี่ยน TP เดิม
+         double tmpSL = slNew, tmpTP = tpCur;
+         EnsureStopsDistance(tmpSL, tmpTP, ORDER_TYPE_BUY);
+         // อัปเดตเฉพาะเมื่อ SL ดีขึ้น (สูงขึ้น) และยังต่ำกว่าราคา
+         if(slCur <= 0.0 || tmpSL > slCur + p){
+            if(tmpSL < tick.bid){
+               if(!trade.PositionModify(_Symbol, NormalizeDouble(tmpSL, (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS)), tpCur)){
+                  Print("Trailing modify BUY failed: ", GetLastError());
+               }
+            }
+         }
+      }else if(type == POSITION_TYPE_SELL){
+         double swingHigh;
+         if(!FindLastSwingHigh(InpSwingLeft, InpSwingRight, maxScanBars, swingHigh)) continue;
+         double slNew = swingHigh;
+         double tmpSL = slNew, tmpTP = tpCur;
+         EnsureStopsDistance(tmpSL, tmpTP, ORDER_TYPE_SELL);
+         // อัปเดตเฉพาะเมื่อ SL ดีขึ้น (ต่ำลง) และยังสูงกว่าราคา
+         if(slCur <= 0.0 || tmpSL < slCur - p){
+            if(tmpSL > tick.ask){
+               if(!trade.PositionModify(_Symbol, NormalizeDouble(tmpSL, (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS)), tpCur)){
+                  Print("Trailing modify SELL failed: ", GetLastError());
+               }
+            }
+         }
+      }
+   }
 }
 
 void OpenTrade(int dir){
@@ -193,4 +303,7 @@ void OnTick(){
    if(stochCrossDown && macdDown && !HasOpenPosition(-1)){
       OpenTrade(-1);
    }
+
+   //--- Swing Trailing on new bar
+   DoSwingTrailing();
 }
